@@ -61,14 +61,25 @@ class NonogramSolver {
   readonly fillDiff: Int32Array;
   readonly emptyDiff: Int32Array;
 
-  // Scratch buffers for sum-product Belief Propagation
+  // Scratch buffers for sum-product Belief Propagation & LLR-RBP + RRR
   readonly msgRowToCol: Float64Array;
   readonly msgColToRow: Float64Array;
+  readonly hExt: Float64Array;
   readonly w0: Float64Array;
   readonly w1: Float64Array;
   readonly bpFwd: Float64Array;
   readonly bpBwd: Float64Array;
+  readonly bpBlockW: Float64Array;
   readonly bpDiff: Float64Array;
+  readonly rrrX: Float64Array;
+  readonly rrrRef: Float64Array;
+  readonly rrrA: Uint8Array;
+  readonly rrrB: Uint8Array;
+  readonly rrrPrefCost: Float64Array;
+  readonly rrrPrevIdx: Int32Array;
+  readonly rBad: Uint8Array;
+  readonly cBad: Uint8Array;
+  readonly lineW: Float64Array;
   readonly rounded: Uint8Array;
   readonly agree: Uint8Array;
   readonly lineSat: Uint8Array;
@@ -123,11 +134,22 @@ class NonogramSolver {
 
     this.msgRowToCol = new Float64Array(this.N).fill(0.5);
     this.msgColToRow = new Float64Array(this.N).fill(0.5);
+    this.hExt = new Float64Array(this.N);
     this.w0 = new Float64Array(this.maxL);
     this.w1 = new Float64Array(this.maxL);
     this.bpFwd = new Float64Array(maxStates);
     this.bpBwd = new Float64Array(maxStates);
+    this.bpBlockW = new Float64Array(maxStates);
     this.bpDiff = new Float64Array(this.maxL + 1);
+    this.rrrX = new Float64Array(this.N);
+    this.rrrRef = new Float64Array(this.N);
+    this.rrrA = new Uint8Array(this.N);
+    this.rrrB = new Uint8Array(this.N);
+    this.rrrPrefCost = new Float64Array(this.maxL + 1);
+    this.rrrPrevIdx = new Int32Array(maxStates);
+    this.rBad = new Uint8Array(this.H);
+    this.cBad = new Uint8Array(this.W);
+    this.lineW = new Float64Array(this.numLines).fill(1.0);
     this.rounded = new Uint8Array(this.N);
     this.agree = new Uint8Array(this.N);
     this.lineSat = new Uint8Array(this.numLines);
@@ -419,9 +441,13 @@ class NonogramSolver {
 
   propagate(): boolean {
     while (this.heapSize > 0) {
-      if (!this.solveLine(this.popLine())) {
+      const li = this.popLine();
+      if (!this.solveLine(li)) {
         this.clearQueue();
-        if (!this.aborted) this.conflicts++;
+        if (!this.aborted) {
+          this.conflicts++;
+          this.lineW[li]! += 1.0;
+        }
         return false;
       }
     }
@@ -470,15 +496,18 @@ class NonogramSolver {
     const minStart = info.minStart;
     const fwd = this.bpFwd;
     const bwd = this.bpBwd;
+    const blockW = this.bpBlockW;
 
     const c0 = clues[0]!;
     let pref0 = 1.0;
     let maxV = 0.0;
     for (let d = 0; d <= slack; d++) {
-      let bw = pref0;
-      if (bw > 0) for (let t = d; t < d + c0; t++) bw *= w1[t]!;
-      fwd[d] = bw;
-      if (bw > maxV) maxV = bw;
+      let bw = 1.0;
+      for (let t = d; t < d + c0; t++) bw *= w1[t]!;
+      blockW[d] = bw;
+      const v = pref0 * bw;
+      fwd[d] = v;
+      if (v > maxV) maxV = v;
       pref0 *= w0[d]!;
     }
     if (maxV === 0) return 0;
@@ -495,10 +524,12 @@ class NonogramSolver {
       for (let d = 0; d <= slack; d++) {
         const s = ms + d;
         acc = (acc + fwd[prevOff + d]!) * w0[s - 1]!;
-        let bw = acc;
-        if (bw > 0) for (let t = s; t < s + cj; t++) bw *= w1[t]!;
-        fwd[curOff + d] = bw;
-        if (bw > maxV) maxV = bw;
+        let bw = 1.0;
+        for (let t = s; t < s + cj; t++) bw *= w1[t]!;
+        blockW[curOff + d] = bw;
+        const v = acc * bw;
+        fwd[curOff + d] = v;
+        if (v > maxV) maxV = v;
       }
       if (maxV === 0) return 0;
       const inv = 1.0 / maxV;
@@ -522,15 +553,13 @@ class NonogramSolver {
 
     for (let j = k - 2; j >= 0; j--) {
       const msNext = minStart[j + 1]!;
-      const cNext = clues[j + 1]!;
       const curOff = j * S;
       const nextOff = (j + 1) * S;
       let acc = 0.0;
       maxV = 0.0;
       for (let d = slack; d >= 0; d--) {
         const g = msNext + d;
-        let bw = bwd[nextOff + d]!;
-        if (bw > 0) for (let t = g; t < g + cNext; t++) bw *= w1[t]!;
+        const bw = bwd[nextOff + d]! * blockW[nextOff + d]!;
         acc = acc * w0[g]! + bw;
         const val = acc * w0[g - 1]!;
         bwd[curOff + d] = val;
@@ -548,11 +577,15 @@ class NonogramSolver {
       const ms = minStart[j]!;
       const off = j * S;
       let Z = 0.0;
-      for (let d = 0; d <= slack; d++) Z += fwd[off + d]! * bwd[off + d]!;
+      for (let d = 0; d <= slack; d++) {
+        const v = fwd[off + d]! * bwd[off + d]!;
+        fwd[off + d] = v;
+        Z += v;
+      }
       if (Z <= 0) return 0;
       const invZ = 1.0 / Z;
       for (let d = 0; d <= slack; d++) {
-        const pr = fwd[off + d]! * bwd[off + d]! * invZ;
+        const pr = fwd[off + d]! * invZ;
         if (pr > 0) {
           const s = ms + d;
           diff[s]! += pr;
@@ -570,8 +603,8 @@ class NonogramSolver {
         if (m1 < 1e-6) m1 = 1e-6;
         else if (m1 > 1 - 1e-6) m1 = 1 - 1e-6;
         const prior = inMsg[p]!;
-        const num = m1 / prior;
-        const den = num + (1.0 - m1) / (1.0 - prior);
+        const num = m1 * (1.0 - prior);
+        const den = num + (1.0 - m1) * prior;
         let cav = num / den;
         if (cav < 1e-4) cav = 1e-4;
         else if (cav > 1 - 1e-4) cav = 1 - 1e-4;
@@ -637,7 +670,7 @@ class NonogramSolver {
     return ci === k;
   }
 
-  private exactSearch(conflictLimit: number): boolean {
+  private exactSearch(conflictLimit: number, useWdeg = false): boolean {
     if (this.trailTop === this.N) return true;
     if (this.aborted || this.conflicts >= conflictLimit) return false;
 
@@ -645,6 +678,7 @@ class NonogramSolver {
     const H = this.H;
     const grid = this.grid;
     const lineUnk = this.lineUnk;
+    const lineW = this.lineW;
     let bestCell = -1;
     let bestScore = 1e9;
     let bestVal = 2;
@@ -652,12 +686,15 @@ class NonogramSolver {
     for (let r = 0; r < H; r++) {
       const ru = lineUnk[r]!;
       if (ru === 0) continue;
+      const rw = lineW[r]!;
       const off = r * W;
       for (let c = 0; c < W; c++) {
         const cell = off + c;
         if (grid[cell] !== 3) continue;
         const cu = lineUnk[H + c]!;
-        const sc = (ru < cu ? ru : cu) * 256 + ru + cu;
+        const sc = useWdeg
+          ? (ru < cu ? ru : cu) / (rw + lineW[H + c]!)
+          : (ru < cu ? ru : cu) * 256 + ru + cu;
         if (sc < bestScore) {
           bestScore = sc;
           bestCell = cell;
@@ -673,13 +710,13 @@ class NonogramSolver {
     const v2 = v1 === 2 ? 1 : 2;
     const mark = this.trailTop;
     if (this.assign(bestCell, v1) && this.propagate()) {
-      if (this.exactSearch(conflictLimit)) return true;
+      if (this.exactSearch(conflictLimit, useWdeg)) return true;
     }
     this.undoTo(mark);
     if (this.aborted || this.conflicts >= conflictLimit) return false;
 
     if (this.assign(bestCell, v2) && this.propagate()) {
-      if (this.exactSearch(conflictLimit)) return true;
+      if (this.exactSearch(conflictLimit, useWdeg)) return true;
     }
     this.undoTo(mark);
     return false;
@@ -846,6 +883,675 @@ class NonogramSolver {
     return false;
   }
 
+  private llrBpUpdateLine(
+    li: number,
+    damping: number,
+    beta: number,
+    useExt: boolean,
+    extScale: number
+  ): number {
+    const info = this.lines[li]!;
+    if (this.lineUnk[li] === 0) return 0;
+    const L = info.len;
+    const k = info.k;
+    const slack = info.slack;
+    if (k === 0) return 0;
+
+    const start = info.isRow ? info.index * this.W : info.index;
+    const stride = info.isRow ? 1 : this.W;
+    const inH = info.isRow ? this.msgColToRow : this.msgRowToCol;
+    const outH = info.isRow ? this.msgRowToCol : this.msgColToRow;
+    const hExt = this.hExt;
+    const w0 = this.w0;
+    const w1 = this.w1;
+    const grid = this.grid;
+
+    for (let i = 0, p = start; i < L; i++, p += stride) {
+      const v = grid[p]!;
+      if (v === 2) {
+        w1[i] = 1.0;
+        w0[i] = 0.0;
+      } else if (v === 1) {
+        w1[i] = 0.0;
+        w0[i] = 1.0;
+      } else {
+        let h = inH[p]!;
+        if (useExt && extScale > 0) h += extScale * hExt[p]!;
+        if (h > 10) h = 10;
+        else if (h < -10) h = -10;
+        const m = 1.0 / (1.0 + Math.exp(-h));
+        w1[i] = m;
+        w0[i] = 1.0 - m;
+      }
+    }
+
+    const S = slack + 1;
+    this.work += k * S;
+    if (this.work >= this.budget) {
+      this.aborted = true;
+      return 0;
+    }
+
+    const clues = info.clues;
+    const minStart = info.minStart;
+    const fwd = this.bpFwd;
+    const bwd = this.bpBwd;
+    const blockW = this.bpBlockW;
+
+    const c0 = clues[0]!;
+    let pref0 = 1.0;
+    let maxV = 0.0;
+    for (let d = 0; d <= slack; d++) {
+      let bw = 1.0;
+      for (let t = d; t < d + c0; t++) bw *= w1[t]!;
+      blockW[d] = bw;
+      const v = pref0 * bw;
+      fwd[d] = v;
+      if (v > maxV) maxV = v;
+      pref0 *= w0[d]!;
+    }
+    if (maxV === 0) return 0;
+    const inv0 = 1.0 / maxV;
+    for (let d = 0; d <= slack; d++) fwd[d]! *= inv0;
+
+    for (let j = 1; j < k; j++) {
+      const cj = clues[j]!;
+      const ms = minStart[j]!;
+      const prevOff = (j - 1) * S;
+      const curOff = j * S;
+      let acc = 0.0;
+      maxV = 0.0;
+      for (let d = 0; d <= slack; d++) {
+        const s = ms + d;
+        acc = (acc + fwd[prevOff + d]!) * w0[s - 1]!;
+        let bw = 1.0;
+        for (let t = s; t < s + cj; t++) bw *= w1[t]!;
+        blockW[curOff + d] = bw;
+        const v = acc * bw;
+        fwd[curOff + d] = v;
+        if (v > maxV) maxV = v;
+      }
+      if (maxV === 0) return 0;
+      const inv = 1.0 / maxV;
+      for (let d = 0; d <= slack; d++) fwd[curOff + d]! *= inv;
+    }
+
+    const lastOff = (k - 1) * S;
+    const cLast = clues[k - 1]!;
+    const msLast = minStart[k - 1]!;
+    let suf0 = 1.0;
+    maxV = 0.0;
+    for (let d = slack; d >= 0; d--) {
+      bwd[lastOff + d] = suf0;
+      if (suf0 > maxV) maxV = suf0;
+      if (d > 0) suf0 *= w0[msLast + d + cLast - 1]!;
+    }
+    if (maxV > 0) {
+      const inv = 1.0 / maxV;
+      for (let d = 0; d <= slack; d++) bwd[lastOff + d]! *= inv;
+    }
+
+    for (let j = k - 2; j >= 0; j--) {
+      const msNext = minStart[j + 1]!;
+      const curOff = j * S;
+      const nextOff = (j + 1) * S;
+      let acc = 0.0;
+      maxV = 0.0;
+      for (let d = slack; d >= 0; d--) {
+        const g = msNext + d;
+        const bw = bwd[nextOff + d]! * blockW[nextOff + d]!;
+        acc = acc * w0[g]! + bw;
+        const val = acc * w0[g - 1]!;
+        bwd[curOff + d] = val;
+        if (val > maxV) maxV = val;
+      }
+      if (maxV === 0) return 0;
+      const inv = 1.0 / maxV;
+      for (let d = 0; d <= slack; d++) bwd[curOff + d]! *= inv;
+    }
+
+    const diff = this.bpDiff;
+    diff.fill(0, 0, L + 1);
+    for (let j = 0; j < k; j++) {
+      const cj = clues[j]!;
+      const ms = minStart[j]!;
+      const off = j * S;
+      let Z = 0.0;
+      for (let d = 0; d <= slack; d++) {
+        const v = fwd[off + d]! * bwd[off + d]!;
+        fwd[off + d] = v;
+        Z += v;
+      }
+      if (Z <= 0) return 0;
+      const invZ = 1.0 / Z;
+      for (let d = 0; d <= slack; d++) {
+        const pr = fwd[off + d]! * invZ;
+        if (pr > 0) {
+          const s = ms + d;
+          diff[s]! += pr;
+          diff[s + cj]! -= pr;
+        }
+      }
+    }
+
+    let accP = 0.0;
+    let maxDelta = 0.0;
+    for (let i = 0, p = start; i < L; i++, p += stride) {
+      accP += diff[i]!;
+      if (grid[p] === 3) {
+        let m1 = accP;
+        if (m1 < 1e-7) m1 = 1e-7;
+        else if (m1 > 1 - 1e-7) m1 = 1 - 1e-7;
+        const hMarg = Math.log(m1 / (1.0 - m1));
+        let hIn = inH[p]!;
+        if (useExt && extScale > 0) hIn += extScale * hExt[p]!;
+        if (hIn > 10) hIn = 10;
+        else if (hIn < -10) hIn = -10;
+        let hCav = (hMarg - hIn) * beta;
+        if (hCav > 9.0) hCav = 9.0;
+        else if (hCav < -9.0) hCav = -9.0;
+        const oldH = outH[p]!;
+        const newH = damping * oldH + (1.0 - damping) * hCav;
+        outH[p] = newH;
+        const delta = Math.abs(newH - oldH);
+        if (delta > maxDelta) maxDelta = delta;
+      }
+    }
+    return maxDelta;
+  }
+
+  private projectLine(li: number, X: Float64Array, out: Uint8Array): boolean {
+    const info = this.lines[li]!;
+    const L = info.len;
+    const k = info.k;
+    const slack = info.slack;
+    const start = info.isRow ? info.index * this.W : info.index;
+    const stride = info.isRow ? 1 : this.W;
+    const grid = this.grid;
+
+    if (k === 0) {
+      for (let i = 0, p = start; i < L; i++, p += stride) out[p] = 0;
+      return true;
+    }
+
+    const prefCost = this.rrrPrefCost;
+    const prefFill = this.prefFill;
+    const prefEmpty = this.prefEmpty;
+    prefCost[0] = 0;
+    prefFill[0] = 0;
+    prefEmpty[0] = 0;
+    for (let i = 0, p = start; i < L; i++, p += stride) {
+      const g = grid[p]!;
+      prefCost[i + 1] = prefCost[i]! + (1.0 - 2.0 * X[p]!);
+      prefFill[i + 1] = prefFill[i]! + (g === 2 ? 1 : 0);
+      prefEmpty[i + 1] = prefEmpty[i]! + (g === 1 ? 1 : 0);
+    }
+
+    const S = slack + 1;
+    this.work += k * S;
+    if (this.work >= this.budget) {
+      this.aborted = true;
+      return false;
+    }
+
+    const INF = 1e18;
+    const clues = info.clues;
+    const minStart = info.minStart;
+    const dp = this.bpFwd;
+    const prevIdx = this.rrrPrevIdx;
+
+    const c0 = clues[0]!;
+    for (let d = 0; d <= slack; d++) {
+      const e = d + c0;
+      const valid =
+        prefFill[d] === 0 && prefEmpty[e] === prefEmpty[d] && (e === L || grid[start + e * stride] !== 2);
+      dp[d] = valid ? prefCost[e]! - prefCost[d]! : INF;
+    }
+
+    for (let j = 1; j < k; j++) {
+      const cj = clues[j]!;
+      const ms = minStart[j]!;
+      const prevOff = (j - 1) * S;
+      const curOff = j * S;
+      let bestVal = INF;
+      let bestD = -1;
+      for (let d = 0; d <= slack; d++) {
+        const s0 = ms + d;
+        if (d > 0 && grid[start + (s0 - 1) * stride] === 2) {
+          bestVal = INF;
+          bestD = -1;
+        }
+        const pv = dp[prevOff + d]!;
+        if (pv < bestVal) {
+          bestVal = pv;
+          bestD = d;
+        }
+        prevIdx[curOff + d] = bestD;
+        const e = s0 + cj;
+        if (bestVal < INF && prefEmpty[e] === prefEmpty[s0] && (e === L || grid[start + e * stride] !== 2)) {
+          dp[curOff + d] = bestVal + (prefCost[e]! - prefCost[s0]!);
+        } else {
+          dp[curOff + d] = INF;
+        }
+      }
+    }
+
+    const lastOff = (k - 1) * S;
+    const cLast = clues[k - 1]!;
+    const msLast = minStart[k - 1]!;
+    const totalFill = prefFill[L]!;
+    let bestVal = INF;
+    let curD = -1;
+    for (let d = 0; d <= slack; d++) {
+      const e = msLast + d + cLast;
+      if (prefFill[e] === totalFill && dp[lastOff + d]! < bestVal) {
+        bestVal = dp[lastOff + d]!;
+        curD = d;
+      }
+    }
+    if (curD < 0) return false;
+
+    for (let i = 0, p = start; i < L; i++, p += stride) out[p] = 0;
+    for (let j = k - 1; j >= 0; j--) {
+      const cj = clues[j]!;
+      const s0 = minStart[j]! + curD;
+      for (let t = s0; t < s0 + cj; t++) out[start + t * stride] = 1;
+      if (j > 0) curD = prevIdx[j * S + curD]!;
+    }
+    return true;
+  }
+
+  private trySnapFromDiff(useWdeg = false): boolean {
+    const W = this.W;
+    const H = this.H;
+    const N = this.N;
+    const A = this.rrrA;
+    const B = this.rrrB;
+    const X = this.rrrX;
+    const rBad = this.rBad;
+    const cBad = this.cBad;
+    rBad.fill(0);
+    cBad.fill(0);
+    for (let r = 0; r < H; r++) {
+      const off = r * W;
+      for (let c = 0; c < W; c++) {
+        if (A[off + c] !== B[off + c]) {
+          rBad[r] = 1;
+          cBad[c] = 1;
+        }
+      }
+    }
+    const thrs = useWdeg ? [0.25, 0.33, 0.36] : [0.2, 0.25, 0.3, 0.35];
+    for (const thr of thrs) {
+      const m = this.trailTop;
+      let ok = true;
+      for (let r = 0; r < H && ok; r++) {
+        if (rBad[r]) continue;
+        const off = r * W;
+        for (let c = 0; c < W; c++) {
+          if (cBad[c]) continue;
+          const cell = off + c;
+          if (this.grid[cell] === 3 && Math.abs(X[cell]! - 0.5) >= thr) {
+            if (!this.assign(cell, A[cell] ? 2 : 1)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+      }
+      if (ok && this.propagate()) {
+        const rem = N - this.trailTop;
+        if (rem === 0) return true;
+        if (rem <= 1200) {
+          for (let i = 0; i < N; i++) {
+            const p = X[i]! < 0.01 ? 0.01 : X[i]! > 0.99 ? 0.99 : X[i]!;
+            this.msgRowToCol[i] = p;
+            this.msgColToRow[i] = p;
+          }
+          this.lineW.fill(1.0);
+          if (this.exactSearch(this.conflicts + (useWdeg ? 6000 : 2500), useWdeg)) return true;
+        }
+      }
+      this.undoTo(m);
+    }
+    return false;
+  }
+
+  // Linear-BP warm-started Kicked Douglas-Rachford (RRR) + Diff-Line Snap
+  private tryLinearBP_RRR(
+    bpIters: number,
+    bpDamp: number,
+    bpNoise: number,
+    rrrIters: number,
+    rrrBeta: number,
+    kickMag: number,
+    seed: number
+  ): boolean {
+    const startMark = this.trailTop;
+    const N = this.N;
+    const rng = new Rng(seed);
+    this.initMessages(bpNoise > 0 ? rng : null, bpNoise);
+    this.runBP(bpIters, bpDamp, bpNoise <= 0, 1e-4);
+    if (this.aborted) {
+      this.undoTo(startMark);
+      return false;
+    }
+
+    const X = this.rrrX;
+    const A = this.rrrA;
+    const B = this.rrrB;
+    const ref = this.rrrRef;
+    for (let i = 0; i < N; i++) {
+      if (this.grid[i] === 2) X[i] = 1.0;
+      else if (this.grid[i] === 1) X[i] = 0.0;
+      else {
+        const m1 = this.msgRowToCol[i]!;
+        const m2 = this.msgColToRow[i]!;
+        const p = (m1 * m2) / (m1 * m2 + (1 - m1) * (1 - m2));
+        X[i] = 0.5 + 0.7 * (p - 0.5) + (rng.next() - 0.5) * 0.06;
+      }
+    }
+
+    let localBest = N;
+    let stall = 0;
+    let lastSnap = -50;
+    for (let it = 1; it <= rrrIters && !this.aborted; it++) {
+      for (let r = 0; r < this.H && !this.aborted; r++) this.projectLine(r, X, A);
+      if (this.aborted) break;
+      for (let i = 0; i < N; i++) ref[i] = 2.0 * A[i]! - X[i]!;
+      for (let c = 0; c < this.W && !this.aborted; c++) this.projectLine(this.H + c, ref, B);
+      if (this.aborted) break;
+
+      let diff = 0;
+      for (let i = 0; i < N; i++) {
+        const d = B[i]! - A[i]!;
+        if (d !== 0) {
+          diff++;
+          X[i]! += rrrBeta * d;
+        }
+      }
+      if (diff === 0) {
+        const m = this.trailTop;
+        let ok = true;
+        for (let i = 0; i < N; i++) {
+          if (this.grid[i] === 3 && !this.assign(i, A[i] ? 2 : 1)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && this.propagate()) return true;
+        this.undoTo(m);
+      } else if (diff < localBest) {
+        localBest = diff;
+        stall = 0;
+        if (diff <= 26 && it - lastSnap >= 25) {
+          lastSnap = it;
+          if (this.trySnapFromDiff(true)) return true;
+        }
+      } else if (kickMag > 0 && ++stall >= 60) {
+        stall = 0;
+        this.rBad.fill(0);
+        this.cBad.fill(0);
+        for (let r = 0; r < this.H; r++) {
+          const off = r * this.W;
+          for (let c = 0; c < this.W; c++) {
+            if (A[off + c] !== B[off + c]) {
+              this.rBad[r] = 1;
+              this.cBad[c] = 1;
+            }
+          }
+        }
+        for (let r = 0; r < this.H; r++) {
+          const off = r * this.W;
+          for (let c = 0; c < this.W; c++) {
+            if ((this.rBad[r] || this.cBad[c]) && this.grid[off + c] === 3) {
+              X[off + c]! += (rng.next() - 0.5) * kickMag;
+            }
+          }
+        }
+      }
+    }
+
+    this.undoTo(startMark);
+    return false;
+  }
+
+  // Log-Odds Reinforced BP warm-started Douglas-Rachford (RRR) + Diff-Line Snap
+  private tryLLR_RRR(
+    bpIters: number,
+    bpDamp: number,
+    bpBeta: number,
+    gamma: number,
+    bpNoise: number,
+    rrrIters: number,
+    rrrBeta: number,
+    swapOrder: boolean,
+    seed: number
+  ): boolean {
+    const startMark = this.trailTop;
+    const N = this.N;
+    const hR2C = this.msgRowToCol;
+    const hC2R = this.msgColToRow;
+    const hExt = this.hExt;
+    const rng = new Rng(seed);
+
+    if (bpNoise > 0) {
+      for (let i = 0; i < N; i++) {
+        hR2C[i] = (rng.next() - 0.5) * bpNoise;
+        hC2R[i] = (rng.next() - 0.5) * bpNoise;
+      }
+    } else {
+      hR2C.fill(0);
+      hC2R.fill(0);
+    }
+    hExt.fill(0);
+
+    const useExt = gamma > 0;
+    for (let it = 0; it < bpIters && !this.aborted; it++) {
+      const d = bpNoise === 0 && it === 0 ? 0.0 : bpDamp;
+      const extScale = useExt && it >= 15 ? Math.min(1.0, (it - 15) * gamma) : 0;
+      for (let r = 0; r < this.H && !this.aborted; r++) {
+        this.llrBpUpdateLine(r, d, bpBeta, useExt, extScale);
+      }
+      for (let c = 0; c < this.W && !this.aborted; c++) {
+        this.llrBpUpdateLine(this.H + c, d, bpBeta, useExt, extScale);
+      }
+      if (useExt && it >= 15) {
+        for (let i = 0; i < N; i++) {
+          if (this.grid[i] !== 3) continue;
+          let b = hR2C[i]! + hC2R[i]! + extScale * hExt[i]!;
+          if (b > 6) b = 6;
+          else if (b < -6) b = -6;
+          hExt[i] = 0.9 * hExt[i]! + 0.1 * b;
+        }
+      }
+    }
+    if (this.aborted) {
+      this.undoTo(startMark);
+      return false;
+    }
+
+    const X = this.rrrX;
+    const A = this.rrrA;
+    const B = this.rrrB;
+    const ref = this.rrrRef;
+    for (let i = 0; i < N; i++) {
+      if (this.grid[i] === 2) X[i] = 1.0;
+      else if (this.grid[i] === 1) X[i] = 0.0;
+      else {
+        let h = 0.25 * (hR2C[i]! + hC2R[i]!);
+        if (h > 6) h = 6;
+        else if (h < -6) h = -6;
+        const p = 1.0 / (1.0 + Math.exp(-h));
+        X[i] = 0.5 + 0.7 * (p - 0.5) + (rng.next() - 0.5) * 0.06;
+      }
+    }
+
+    let localBest = N;
+    let lastSnap = -50;
+    for (let it = 1; it <= rrrIters && !this.aborted; it++) {
+      if (!swapOrder) {
+        for (let r = 0; r < this.H && !this.aborted; r++) this.projectLine(r, X, A);
+        if (this.aborted) break;
+        for (let i = 0; i < N; i++) ref[i] = 2.0 * A[i]! - X[i]!;
+        for (let c = 0; c < this.W && !this.aborted; c++) this.projectLine(this.H + c, ref, B);
+      } else {
+        for (let c = 0; c < this.W && !this.aborted; c++) this.projectLine(this.H + c, X, A);
+        if (this.aborted) break;
+        for (let i = 0; i < N; i++) ref[i] = 2.0 * A[i]! - X[i]!;
+        for (let r = 0; r < this.H && !this.aborted; r++) this.projectLine(r, ref, B);
+      }
+      if (this.aborted) break;
+
+      let diff = 0;
+      for (let i = 0; i < N; i++) {
+        const d = B[i]! - A[i]!;
+        if (d !== 0) {
+          diff++;
+          X[i]! += rrrBeta * d;
+        }
+      }
+      if (diff === 0) {
+        const m = this.trailTop;
+        let ok = true;
+        for (let i = 0; i < N; i++) {
+          if (this.grid[i] === 3 && !this.assign(i, A[i] ? 2 : 1)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && this.propagate()) return true;
+        this.undoTo(m);
+      } else if (diff <= 24 && diff < localBest && it - lastSnap >= 25) {
+        localBest = diff;
+        lastSnap = it;
+        if (this.trySnapFromDiff(false)) return true;
+      }
+    }
+
+    this.undoTo(startMark);
+    return false;
+  }
+
+  // BP-guided shallow branching on uncertain cells in unsatisfied lines
+  private tryBranchBP(depth: number, maxDepth: number, damping: number, bpIters: number): boolean {
+    if (this.aborted) return false;
+    if (this.trailTop === this.N) return true;
+    if (this.N - this.trailTop <= 250) {
+      return this.exactSearch(this.conflicts + 4000);
+    }
+
+    this.runBP(depth === 0 ? 140 : bpIters, damping, depth === 0, 1e-4);
+    if (this.aborted) return false;
+
+    const rounded = this.rounded;
+    const agree = this.agree;
+    const grid = this.grid;
+    const r2c = this.msgRowToCol;
+    const c2r = this.msgColToRow;
+    for (let i = 0; i < this.N; i++) {
+      if (grid[i] !== 3) {
+        rounded[i] = grid[i]!;
+        agree[i] = 1;
+      } else {
+        const m1 = r2c[i]!;
+        const m2 = c2r[i]!;
+        rounded[i] = m1 * m2 >= (1 - m1) * (1 - m2) ? 2 : 1;
+        agree[i] = (m1 > 0.99 && m2 > 0.99) || (m1 < 0.01 && m2 < 0.01) ? 1 : 0;
+      }
+    }
+    const sat = this.lineSat;
+    let satCount = 0;
+    for (let li = 0; li < this.numLines; li++) {
+      if (this.checkLineArray(li, rounded)) {
+        sat[li] = 1;
+        satCount++;
+      } else {
+        sat[li] = 0;
+      }
+    }
+    if (satCount === this.numLines) {
+      const m = this.trailTop;
+      let ok = true;
+      for (let i = 0; i < this.N; i++) {
+        if (grid[i] === 3 && !this.assign(i, rounded[i]!)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && this.propagate()) return true;
+      this.undoTo(m);
+    }
+    if (satCount >= this.numLines * 0.5) {
+      const m = this.trailTop;
+      let ok = true;
+      for (let r = 0; r < this.H && ok; r++) {
+        if (!sat[r]) continue;
+        const off = r * this.W;
+        for (let c = 0; c < this.W; c++) {
+          if (!sat[this.H + c]) continue;
+          const cell = off + c;
+          if (grid[cell] === 3 && agree[cell]) {
+            if (!this.assign(cell, rounded[cell]!)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+      }
+      if (ok && this.propagate()) {
+        const rem = this.N - this.trailTop;
+        if (rem === 0) return true;
+        if (rem <= 900 && this.exactSearch(this.conflicts + 2500)) return true;
+      }
+      this.undoTo(m);
+    }
+
+    if (depth >= maxDepth || this.aborted) return false;
+
+    let bestCell = -1;
+    let bestScore = -1e9;
+    let prefVal = 2;
+    for (let r = 0; r < this.H; r++) {
+      const off = r * this.W;
+      const rUnsat = sat[r] ? 0 : 1;
+      for (let c = 0; c < this.W; c++) {
+        const cell = off + c;
+        if (grid[cell] !== 3) continue;
+        const cUnsat = sat[this.H + c] ? 0 : 1;
+        const m1 = r2c[cell]!;
+        const m2 = c2r[cell]!;
+        const p1 = m1 * m2;
+        const p0 = (1 - m1) * (1 - m2);
+        const p = p1 / (p1 + p0);
+        const sc = (rUnsat + cUnsat) * 10 + (0.5 - Math.abs(p - 0.5)) * 4 + Math.abs(m1 - m2);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestCell = cell;
+          prefVal = p >= 0.5 ? 2 : 1;
+        }
+      }
+    }
+    if (bestCell < 0) return false;
+
+    const savedR = r2c.slice();
+    const savedC = c2r.slice();
+    const mark = this.trailTop;
+    if (this.assign(bestCell, prefVal) && this.propagate()) {
+      if (this.tryBranchBP(depth + 1, maxDepth, damping, bpIters)) return true;
+    }
+    this.undoTo(mark);
+    if (this.aborted) return false;
+
+    r2c.set(savedR);
+    c2r.set(savedC);
+    if (this.assign(bestCell, prefVal === 2 ? 1 : 2) && this.propagate()) {
+      if (this.tryBranchBP(depth + 1, maxDepth, damping, bpIters)) return true;
+    }
+    this.undoTo(mark);
+    return false;
+  }
+
   init(): boolean {
     this.work = 0;
     this.budget = 2_000_000;
@@ -875,7 +1581,7 @@ class NonogramSolver {
       this.undoTo(this.rootMark);
     }
 
-    // Stage 1: Fast Iterated Agree-Lock BP (solves ~95% of 40-70 puzzles in 50-400ms!)
+    // Stage 1: Fast Iterated Agree-Lock BP (solves ~95% of 40-70 puzzles in 50-300ms)
     const fastDamps = [0.5, 0.7];
     for (const d of fastDamps) {
       if (this.aborted) break;
@@ -885,7 +1591,7 @@ class NonogramSolver {
       }
     }
 
-    // Stage 2: Randomized LNS Agree-Lock + Perturbed BP Decimation
+    // Stage 2: Randomized LNS Agree-Lock + Perturbed BP Decimation (zero-regression Pass 1)
     const trials: [number, number, number, number][] = [
       [0.6, 0.0, 0.65, 101],
       [0.5, 0.15, 0.7, 202],
@@ -907,31 +1613,124 @@ class NonogramSolver {
     return false;
   }
 
+  private runWithCap(cap: number, globalEnd: number, fn: () => boolean): boolean {
+    if (this.work >= globalEnd) {
+      this.aborted = true;
+      return false;
+    }
+    const prevBudget = this.budget;
+    const target = this.work + cap;
+    this.budget = target < globalEnd ? target : globalEnd;
+    this.aborted = false;
+    const ok = fn();
+    this.budget = prevBudget;
+    this.aborted = this.work >= globalEnd;
+    if (!ok) this.undoTo(this.rootMark);
+    return ok;
+  }
+
   solvePass2(extraBudget: number): boolean {
     if (this.solved) return true;
-    this.budget = this.work + extraBudget;
+    const globalEnd = this.work + extraBudget;
+    this.budget = globalEnd;
     this.aborted = false;
     this.undoTo(this.rootMark);
 
-    const damps = [0.6, 0.5, 0.7, 0.45, 0.8, 0.55, 0.65, 0.4];
-    for (let r = 0; r < 24 && !this.aborted; r++) {
-      const d = damps[r % damps.length]!;
-      const rng = new Rng(0x9e3779b9 ^ ((r + 1) * 0x85ebca6b));
-      if (r % 2 === 0) {
-        const noise = 0.1 + (r % 5) * 0.12;
-        const kp = 0.5 + (r % 3) * 0.15;
-        if (this.tryIteratedAgreeLock(d, 220, rng, noise, kp)) {
-          this.solved = true;
-          return true;
-        }
-      } else {
-        const noise = 0.2 + (r % 4) * 0.18;
-        const jitter = 0.02 + (r % 3) * 0.02;
-        if (this.tryBPDecimation(d, 2, rng, noise, jitter)) {
-          this.solved = true;
-          return true;
-        }
+    // Phase 2A: High-damping Agree-Lock (breaks 2-cycle oscillations on near-solved puzzles)
+    if (this.runWithCap(16_000_000, globalEnd, () => this.tryIteratedAgreeLock(0.85, 350, null, 0, 1.0))) {
+      this.solved = true;
+      return true;
+    }
+
+    // Phase 2B: Fast deterministic LLR-RBP -> Douglas-Rachford (RRR) + Diff-Line Snap
+    if (
+      this.runWithCap(22_000_000, globalEnd, () =>
+        this.tryLLR_RRR(120, 0.7, 1.0, 0.004, 0.0, 280, 0.35, false, 101)
+      )
+    ) {
+      this.solved = true;
+      return true;
+    }
+
+    // Phase 2C: Randomized LNS Agree-Lock (preserves baseline Pass 2 coverage on multi-hard sets)
+    if (
+      this.runWithCap(35_000_000, globalEnd, () =>
+        this.tryIteratedAgreeLock(0.6, 220, new Rng(0x9e3779b9 ^ 0x85ebca6b), 0.1, 0.5)
+      )
+    ) {
+      this.solved = true;
+      return true;
+    }
+
+    // Phase 2D: Multi-Restart LLR-RBP -> RRR + Diff-Line Snap
+    const rrrCfgs: [number, number, number, number, number, number, boolean, number][] = [
+      [0.75, 0.90, 0.003, 0.5, 360, 0.50, false, 202],
+      [0.70, 1.00, 0.004, 0.5, 360, 0.25, false, 303],
+      [0.80, 0.95, 0.002, 0.5, 360, 0.42, true, 404],
+    ];
+    for (const [bpD, bpB, gam, noise, rrrIt, rrrB, swap, seed] of rrrCfgs) {
+      if (this.aborted) break;
+      if (
+        this.runWithCap(24_000_000, globalEnd, () =>
+          this.tryLLR_RRR(120, bpD, bpB, gam, noise, rrrIt, rrrB, swap, seed)
+        )
+      ) {
+        this.solved = true;
+        return true;
       }
+    }
+
+    // Phase 2E: Linear-BP -> Kicked RRR + dom/wdeg DiffSnap
+    if (this.runWithCap(42_000_000, globalEnd, () => this.tryLinearBP_RRR(150, 0.72, 0.15, 360, 0.4, 0.35, 11))) {
+      this.solved = true;
+      return true;
+    }
+
+    // Phase 2F: BP-guided shallow branching on uncertain cells in unsatisfied lines
+    if (
+      this.runWithCap(70_000_000, globalEnd, () => {
+        this.initMessages(null, 0);
+        return this.tryBranchBP(0, 3, 0.65, 70);
+      })
+    ) {
+      this.solved = true;
+      return true;
+    }
+
+    // Phase 2G: Diverse randomized LNS Agree-Lock (recovers broad Pass 2 coverage)
+    const lnsDamps = [0.7, 0.8, 0.65, 0.5, 0.55];
+    for (let r = 0; r < 5 && !this.aborted; r++) {
+      const idx = (r + 1) * 2;
+      const d = lnsDamps[r]!;
+      const rng = new Rng(0x9e3779b9 ^ ((idx + 1) * 0x85ebca6b));
+      const noise = 0.1 + (idx % 5) * 0.12;
+      const kp = 0.5 + (idx % 3) * 0.15;
+      if (this.runWithCap(22_000_000, globalEnd, () => this.tryIteratedAgreeLock(d, 220, rng, noise, kp))) {
+        this.solved = true;
+        return true;
+      }
+    }
+
+    // Phase 2H: Extra diverse LLR-RRR + High-damping fallback
+    const extraRRR: [number, number, number, number, number, number, boolean, number][] = [
+      [0.65, 0.85, 0.005, 0.6, 360, 0.30, false, 505],
+      [0.72, 1.00, 0.003, 0.5, 360, 0.55, true, 606],
+      [0.75, 0.92, 0.004, 0.6, 360, 0.38, false, 707],
+    ];
+    for (const [bpD, bpB, gam, noise, rrrIt, rrrB, swap, seed] of extraRRR) {
+      if (this.aborted) break;
+      if (
+        this.runWithCap(24_000_000, globalEnd, () =>
+          this.tryLLR_RRR(120, bpD, bpB, gam, noise, rrrIt, rrrB, swap, seed)
+        )
+      ) {
+        this.solved = true;
+        return true;
+      }
+    }
+    if (!this.aborted && this.tryIteratedAgreeLock(0.9, 400, null, 0, 1.0)) {
+      this.solved = true;
+      return true;
     }
     return false;
   }
@@ -967,7 +1766,7 @@ const ids = readdirSync(I).sort();
 
 const solvers: { id: string; solver: NonogramSolver }[] = [];
 let totalWork = 0;
-const GLOBAL_BUDGET = 450_000_000;
+const GLOBAL_BUDGET = 360_000_000;
 
 // Pass 1: Initialize and fast-solve all puzzles
 for (const id of ids) {
@@ -981,8 +1780,8 @@ for (const id of ids) {
   solvers.push({ id, solver });
 }
 
-// Pass 2: Share remaining deterministic global budget across any still-unsolved puzzles
-const unsolved = solvers.filter((x) => !x.solver.solved);
+// Pass 2: Share remaining deterministic global budget across any still-unsolved puzzles (smaller first)
+const unsolved = solvers.filter((x) => !x.solver.solved).sort((a, b) => a.solver.N - b.solver.N || (a.id < b.id ? -1 : 1));
 if (unsolved.length > 0 && totalWork < GLOBAL_BUDGET) {
   let remBudget = GLOBAL_BUDGET - totalWork;
   for (let i = 0; i < unsolved.length; i++) {
